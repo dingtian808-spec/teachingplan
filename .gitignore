@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Output files (generated)
+output/*.docx
+output/*.json
+output/*.png
+
+# Keep the directory structure
+!output/.gitkeep
+
+# Test files
+test/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+~$*
+*.tmp

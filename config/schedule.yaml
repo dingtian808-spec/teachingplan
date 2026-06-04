@@ -1,0 +1,46 @@
+# 课表数据 - 手动填写或OCR识别结果
+# 每个条目表示一门课的一个排课时段
+#
+# 字段说明：
+#   course_name: 课程名称
+#   class_name: 班级名称
+#   day_of_week: 星期几（1=周一, 2=周二, ..., 7=周日）
+#   periods: 节次（如 "12" 表示1-2节, "56" 表示5-6节, "78" 表示7-8节）
+#   weeks: 周次范围（如 "1-18" 或单个数字 "5"）
+#   teacher: 任课教师（可选）
+
+courses:
+  - course_name: "特殊条件铁路货运组织"
+    class_name: "铁物3241"
+    day_of_week: 1        # 周一
+    periods: "56"         # 5-6节
+    weeks: "1-20"         # 第1到20周
+    teacher: "丁天"
+
+  - course_name: "特殊条件铁路货运组织"
+    class_name: "铁物3242"
+    day_of_week: 1        # 周一
+    periods: "12"         # 1-2节
+    weeks: "1-20"
+    teacher: "丁天"
+
+  - course_name: "特殊条件铁路货运组织"
+    class_name: "铁物3243"
+    day_of_week: 2        # 周二
+    periods: "12"         # 1-2节
+    weeks: "1-20"
+    teacher: "丁天"
+
+  - course_name: "特殊条件铁路货运组织"
+    class_name: "铁物3244"
+    day_of_week: 1        # 周一
+    periods: "78"         # 7-8节
+    weeks: "1-20"
+    teacher: "丁天"
+
+# 填写说明：
+# 1. 从上到下按照课表图片中的每行依次填写
+# 2. 同一门课的不同平行班需分别列出
+# 3. 如果某门课一周上多次，分别列出每次的排课
+# 4. day_of_week: 周一=1, 周二=2, 周三=3, 周四=4, 周五=5, 周六=6, 周日=7
+# 5. periods: 连续数字表示连堂课，如"12"=第1-2节，"345"=第3-5节

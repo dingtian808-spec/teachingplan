@@ -1,0 +1,26 @@
+# 全局配置文件
+# 学期基本信息
+
+semester:
+  academic_year: "2025～2026"
+  semester_num: 2          # 第几学期
+  semester_name: "二"       # 中文学期名
+  start_date: "2026-03-02" # 第1周周一日期
+  total_weeks: 20           # 总教学周数
+
+# 文档生成设置
+output:
+  hours_per_session: 2      # 每次课学时数（固定值）
+
+# OCR 配置（可选，需安装 Tesseract）
+ocr:
+  # Tesseract 安装路径，留空则自动查找 PATH
+  tesseract_path: "D:/Program Files/Tesseract-OCR/tesseract.exe"
+  # tessdata 目录（语言包所在位置）
+  tessdata_dir: "C:/Users/cchen/AppData/Local/0install.net/implementations/sha256new_JCCQDCLOYQPYCEPZF325EEMUOXSHGMIFC42HMBHVLBFPWCTZ75KA/tessdata"
+  # 识别语言（chi_sim=中文简体, eng=英文）
+  lang: "chi_sim+eng"
+
+# 学校信息
+school:
+  name: "陕西铁路工程职业技术学院"
