@@ -233,8 +233,18 @@ def generate_progress_table(
     filename = f"授课计划--{safe_name}（{short_classes}）.docx"
     filepath = output_path / filename
 
-    doc.save(str(filepath))
-    print(f"已生成: {filepath}")
+    try:
+        doc.save(str(filepath))
+        print(f"已生成: {filepath}")
+    except PermissionError:
+        # 文件被占用（如WPS正打开），换个文件名
+        import time
+        alt_name = f"授课计划--{safe_name}（{short_classes}）_{int(time.time())}.docx"
+        alt_path = output_path / alt_name
+        doc.save(str(alt_path))
+        print(f"已生成: {alt_path}")
+        print(f"（原文件被占用，已使用备用名称）")
+        filepath = alt_path
 
     return str(filepath)
 

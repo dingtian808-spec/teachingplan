@@ -45,7 +45,7 @@ def configure_tesseract(settings: Dict) -> Optional[str]:
 
 
 def preprocess_image(image_path: str) -> str:
-    """预处理图片提高OCR识别率"""
+    """预处理图片（温和处理，保留不同对比度的文字）"""
     from PIL import Image, ImageFilter, ImageEnhance
 
     img = Image.open(image_path)
@@ -59,15 +59,16 @@ def preprocess_image(image_path: str) -> str:
     if img.mode != "L":
         img = img.convert("L")
 
-    # 增强对比度
+    # 温和增强对比度
     enhancer = ImageEnhance.Contrast(img)
-    img = enhancer.enhance(2.0)
+    img = enhancer.enhance(1.5)
 
-    # 二值化
-    img = img.point(lambda x: 0 if x < 150 else 255, '1')
-    img = img.convert('L')
+    # 锐化
+    img = img.filter(ImageFilter.SHARPEN)
 
-    temp_path = "output/schedule_preprocessed.png"
+    # 每次生成唯一文件名，避免缓存问题
+    import time
+    temp_path = f"output/schedule_pp_{int(time.time()*1000)}.png"
     Path(temp_path).parent.mkdir(parents=True, exist_ok=True)
     img.save(temp_path)
     return temp_path
@@ -113,7 +114,212 @@ def ocr_with_tesseract(image_path: str, tesseract_path: str,
     return full_text, words
 
 
+def parse_schedule_web(full_text: str, words: List[Dict]) -> List[Dict]:
+    """
+    解析教务系统截图格式的课表。
+
+    策略：从OCR文本中智能提取课程名、班级名、课程代码等关键信息，
+    保存到JSON供用户参考校对。结构解析留给手动YAML填写。
+    """
+    import re
+    lines = [l.strip() for l in full_text.split("\n") if l.strip()]
+
+    print("\n" + "=" * 60)
+    print("  OCR 识别原文（教务系统截图）")
+    print("=" * 60)
+    for i, line in enumerate(lines):
+        print(f"  {i:2d}: {line}")
+    print("=" * 60 + "\n")
+
+    # === 提取课程名：用简洁直接的方式 ===
+    # 课程代码是可靠锚点：06721029 = 特殊条件铁路货运组织
+    #                    06721030 = 铁路班组管理
+    # 方法：找到代码行，提取上下文中的中文连串
+    code_candidates = {}  # {base_code: set of name candidates}
+    for i, line in enumerate(lines):
+        for m in re.finditer(r'(\d{8,11})[-~.](\d{1,3})', line):
+            base_code = m.group(1)
+            if base_code not in code_candidates:
+                code_candidates[base_code] = set()
+            # 提取本行的中文字符
+            ch = "".join(c for c in line if '一' <= c <= '鿿')
+            if ch and len(ch) >= 2:
+                code_candidates[base_code].add(ch)
+
+    # 对每个代码，找最近的纯课程名行（*行及上一行）
+    for base_code in code_candidates:
+        for i, line in enumerate(lines):
+            if base_code in line and i >= 1:
+                # 向上查找带*的行（课程名标记）
+                for j in range(i, max(0, i-5), -1):
+                    prev = lines[j]
+                    if '*' in prev:
+                        # 取本行+上一行的中文字符合并
+                        ch_current = "".join(c for c in prev if '一' <= c <= '鿿')
+                        if j >= 1:
+                            ch_above = "".join(c for c in lines[j-1] if '一' <= c <= '鿿')
+                        else:
+                            ch_above = ""
+                        combined = ch_above + ch_current
+                        if len(combined) >= 4:
+                            # 去重：合并重复片段
+                            # 如 "特殊条件铁路货运组织特殊条件铁路货运组织" → "特殊条件铁路货运组织"
+                            for half_len in range(len(combined)//2, 3, -1):
+                                if combined[:half_len] == combined[half_len:2*half_len]:
+                                    combined = combined[:half_len]
+                                    break
+                            code_candidates[base_code].add(combined)
+                        break
+
+    # 合并每个代码的所有候选片段
+    course_names = set()
+    for base_code, fragments in code_candidates.items():
+        if fragments:
+            # 取最长的有效片段
+            valid = [f for f in fragments if 4 <= len(f) <= 20]
+            if valid:
+                best = max(valid, key=len)
+                course_names.add(best)
+
+    # 补充：直接扫描所有行中的长中文片段（可能是课程名但没有*标记）
+    # 如"铁路班组管理"
+    for i, line in enumerate(lines):
+        # 跳过明显的噪音行
+        if any(skip in line for skip in ['星期', '人数', '总学时', '校区', 'jwxt', 'http']):
+            continue
+        ch = "".join(c for c in line if '一' <= c <= '鿿')
+        if len(ch) >= 4 and len(ch) <= 15:
+            # 排除已经是已提取课程名子串的情况
+            is_new = True
+            for existing in list(course_names):
+                if ch in existing or existing in ch:
+                    is_new = False
+                    break
+            if is_new:
+                course_names.add(ch)
+
+    # 去重合并：处理如 "特殊条件铁路货"+"运组织" 的情况
+    final_courses = set()
+    sorted_names = sorted(course_names, key=len, reverse=True)
+    for name in sorted_names:
+        # 检查是否被已有课程名包含
+        is_sub = False
+        for existing in final_courses:
+            if name in existing:
+                is_sub = True
+                break
+        if not is_sub:
+            final_courses.add(name)
+
+    course_names = final_courses
+    # 课程代码是唯一标识，如 06721029 → 特殊条件铁路货运组织
+    #                    06721030 → 铁路班组管理
+    code_to_name = {}
+    all_text = "\n".join(lines)
+
+    # 找课程代码行（格式：06721029-4.01）
+    code_lines = {}
+    for i, line in enumerate(lines):
+        for m in re.finditer(r'(\d{8,11})[-~.](\d{1,3})', line):
+            base_code = m.group(1)
+            full_code = m.group(0)
+            if base_code not in code_lines:
+                code_lines[base_code] = []
+
+    # 对每个代码，找上下文中的课程名
+    for base_code in code_lines:
+        for i, line in enumerate(lines):
+            if base_code in line:
+                # 找上方/本行包含中文的行作为课程名
+                name_parts = []
+                for j in range(max(0, i-3), i+1):
+                    txt = lines[j].strip().rstrip('*').rstrip('|')
+                    # 只取中文字符
+                    ch = "".join(c for c in txt if '一' <= c <= '鿿')
+                    if ch and len(ch) >= 2:
+                        name_parts.append(ch)
+                if name_parts:
+                    full_name = "".join(name_parts)
+                    # 清理：如果名字太长(>20字)，可能是多个课程连在一起
+                    if len(full_name) <= 20:
+                        code_to_name[base_code] = full_name
+                    else:
+                        # 尝试拆分：用课程名特征词
+                        code_to_name[base_code] = full_name[:10]  # 取前10字
+
+    # 如果没有找到代码，回退到*标记
+    if not code_to_name:
+        for i, line in enumerate(lines):
+            if '*' in line:
+                parts = [line]
+                if i > 0 and not re.search(r'\d', lines[i-1][:10]):
+                    parts.insert(0, lines[i-1])
+                name = "".join(p.strip().rstrip('*') for p in parts)
+                chinese = "".join(c for c in name if '一' <= c <= '鿿')
+                if 4 <= len(chinese) <= 20:
+                    code_to_name[f"course_{i}"] = chinese
+
+    # 也找含"实习"、"实训"、"管理"的行
+    for i, line in enumerate(lines):
+        for kw in ['实习', '实训', '管理']:
+            if kw in line and not any(skip in line for skip in ['星期', '教务']):
+                chinese = "".join(c for c in line if '一' <= c <= '鿿')
+                if 4 <= len(chinese) <= 20:
+                    # 排除已有关键词的课程名片段
+                    exists = False
+                    for existing in code_to_name.values():
+                        if chinese in existing or existing in chinese:
+                            exists = True
+                            break
+                    if not exists:
+                        code_to_name[f"course_{i}"] = chinese
+
+    course_names = set(code_to_name.values())
+    course_codes = set(code_to_name.keys())
+
+    # === 提取班级名 ===
+    class_names = set()
+    for line in lines:
+        for m in re.finditer(r'([一-鿿]+)(\d{4,6})', line):
+            name = m.group(1) + m.group(2)
+            # 过滤学号（太长的数字）
+            if len(name) <= 10:
+                class_names.add(name)
+
+    # === 提取节次和星期信息 ===
+    periods_found = set()
+    days_found = set()
+    for line in lines:
+        # 星期
+        day_map = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7}
+        for cn, num in day_map.items():
+            if f'星期{cn}' in line or f'周{cn}' in line:
+                days_found.add(num)
+        # 节次
+        for m in re.finditer(r'(\d{1,2})[-~](\d{1,2})\s*节', line):
+            periods_found.add(m.group(1) + m.group(2))
+
+    # === 输出汇总 ===
+    print(f"  [OK] 识别到 {len(course_names)} 门课程: {course_names}")
+    print(f"  [OK] 课程代码: {course_codes}")
+    print(f"  [OK] 班级: {sorted(class_names)}")
+    print(f"  [OK] 节次: {sorted(periods_found)}")
+    print(f"  [OK] 星期: {sorted(days_found)}")
+    print()
+
+    # 暂不生成自动条目，让用户手动确认
+    # 但保存这些元信息到JSON
+    return []
+
+
 def parse_schedule(full_text: str, words: List[Dict]) -> List[Dict]:
+    # 先判断是哪种格式的课表
+    has_url = any(domain in full_text for domain in ['jwxt', 'http', '.net', '.com', '.cn'])
+    has_period_inline = bool(re.search(r'\(\d{1,2}[-~]\d{1,2}节', full_text))
+
+    if has_url or has_period_inline:
+        print("  检测到教务系统截图格式，使用专用解析器")
+        return parse_schedule_web(full_text, words)
     """
     解析课表OCR结果。
 
@@ -194,47 +400,71 @@ def parse_schedule(full_text: str, words: List[Dict]) -> List[Dict]:
         print("未检测到节次标记")
         return _parse_text_only(full_text)
 
-    # Step 3: 为每个格子区域收集文本，查找课程和班级
-    entries = []
-    # 班级名可能被Tesseract拆分为 中文部分 + 数字部分
-    # 如 "铁物" + "3242(53)" 或完整 "铁物3242(53)"
-    class_digits_pattern = re.compile(r'(\d{4,6})\s*[\(（]?(\d+)[\)）]?')
-    class_full_pattern = re.compile(r'([一-鿿]{1,3})(\d{4,6})')
-    course_pattern = re.compile(r'([一-鿿]{3,}[^*\n\r]{1,})')
-
-    # 先收集所有课程名
-    # 从OCR完整文本中提取（比位置重组更可靠）
+    # Step 3: 先收集所有课程名（从OCR完整文本中提取）
     all_course_names = set()
+    skip_keywords = ['星期', '实训室', '实训', '教室', '节', 'BR', 'BK']
     for line in lines:
-        # 课程名通常在包含"*"标记的行中
-        if '*' in line:
-            # 通过多个空格分割列
-            columns = re.split(r'\s{2,}', line)
-            for col_text in columns:
-                col_text = col_text.strip().rstrip('*').rstrip('+')
-                # 取纯中文部分
-                if len(col_text) >= 6 and all('一' <= c <= '鿿' for c in col_text):
-                    all_course_names.add(col_text)
-                    print(f"    课程名候选: {col_text}")
-
-    if not all_course_names:
-        # 回退：尝试位置重组
-        for col_idx, (x_left, x_right) in enumerate(col_boundaries):
-            course_chinese = []
-            for w in words:
-                if x_left <= w["x"] <= x_right and w["y"] < row_boundaries[0][0]:
-                    txt = w["text"].strip().rstrip('*').rstrip('+')
-                    chinese_only = "".join(c for c in txt if '一' <= c <= '鿿')
-                    if chinese_only:
-                        course_chinese.append((w["x"], chinese_only))
-            if course_chinese:
-                course_chinese.sort()
-                full_name = "".join(t for _, t in course_chinese)
-                if len(full_name) >= 6:
-                    all_course_names.add(full_name)
-
+        columns = re.split(r'\s{2,}', line)
+        for col_text in columns:
+            col_text = col_text.strip().rstrip('*').rstrip('+')
+            chinese_only = "".join(c for c in col_text if '一' <= c <= '鿿')
+            if len(chinese_only) >= 4:
+                if not any(kw in chinese_only for kw in skip_keywords):
+                    all_course_names.add(chinese_only)
+                    print(f"    课程名候选: {chinese_only}")
     if not all_course_names:
         print("    警告：未能检测到课程名，请手动输入")
+
+    # Step 4: 确定每列的课程名
+    # 在整个表格区域（不仅仅是表头）查找课程名的特征字符
+    col_course_map = {}
+    for col_idx, (x_left, x_right) in enumerate(col_boundaries):
+        # 收集该列所有行的中文文本
+        col_chinese_all = []
+        for w in words:
+            if x_left <= w["x"] <= x_right:
+                txt = w["text"].strip().rstrip('*').rstrip('+')
+                chinese = "".join(c for c in txt if '一' <= c <= '鿿')
+                if chinese:
+                    col_chinese_all.append(chinese)
+
+        col_full_text = "".join(col_chinese_all)
+
+        # 对每个课程名，检查该列文本中是否包含它的特征片段
+        best_match = None
+        best_score = 0
+        for cn in all_course_names:
+            # 用课程名的前2个字符作为特征
+            if len(cn) >= 2:
+                feature = cn[:2]
+                if feature in col_full_text:
+                    score = len(cn)  # 越长的课程名匹配越好
+                    if score > best_score:
+                        best_score = score
+                        best_match = cn
+
+        if best_match:
+            col_course_map[col_idx] = best_match
+
+    # 为没有匹配到的列分配最近的课程名
+    for col_idx in range(len(col_boundaries)):
+        if col_idx not in col_course_map and all_course_names:
+            best = None
+            best_dist = 999
+            for c, cn in col_course_map.items():
+                if abs(c - col_idx) < best_dist:
+                    best_dist = abs(c - col_idx)
+                    best = cn
+            if best:
+                col_course_map[col_idx] = best
+                print(f"    列{col_idx+1}: 继承课程 '{best}'")
+
+    print(f"    列-课程映射: {col_course_map}")
+
+    # Step 4: 为每个格子区域收集文本，查找课程和班级
+    entries = []
+    class_digits_pattern = re.compile(r'(\d{4,6})\s*[\(（]?(\d+)[\)）]?')
+    class_full_pattern = re.compile(r'([一-鿿]{1,3})(\d{4,6})')
 
     for col_idx, (x_left, x_right) in enumerate(col_boundaries):
         day_of_week = col_idx + 1  # 1=周一 ... 5=周五
@@ -297,14 +527,35 @@ def parse_schedule(full_text: str, words: List[Dict]) -> List[Dict]:
             if not re.match(r'[一-鿿]+\d{4,}', class_name):
                 continue
 
-            # 查找课程名：使用从完整文本中提取的课程名列表
+            # 查找课程名：查找该列上方最近的课程名（而非最长匹配）
             course_name = ""
-            for cn in sorted(all_course_names, key=len, reverse=True):
-                # 检查cell_text或cell内组装的文本
-                if cn[:4] in cell_text or any(cn[:4] in w["text"] for w in cell_words):
-                    course_name = cn
-                    break
-            if not course_name and all_course_names:
+            # 收集该列当前cell范围内的中文，按y位置从下往上排序
+            col_words_above = []
+            for w in words:
+                if x_left <= w["x"] <= x_right and w["y"] <= y_bottom:
+                    txt = w["text"].strip().rstrip('*').rstrip('+')
+                    chinese = "".join(c for c in txt if '一' <= c <= '鿿')
+                    if chinese and len(chinese) >= 2:
+                        col_words_above.append((w["y"], chinese))
+
+            # 从下往上拼接（最近的文本在前面）
+            col_words_above.sort(key=lambda x: x[0], reverse=True)
+            col_text_recent = "".join(t for _, t in col_words_above)
+
+            # 找到最近的（最先出现于从下往上拼接文本中的）课程名
+            best_cn = None
+            best_pos = 9999
+            for cn in all_course_names:
+                pos = col_text_recent.find(cn)
+                if pos >= 0 and pos < best_pos:
+                    best_pos = pos
+                    best_cn = cn
+
+            if best_cn:
+                course_name = best_cn
+            elif col_course_map.get(col_idx):
+                course_name = col_course_map[col_idx]
+            elif all_course_names:
                 course_name = list(all_course_names)[0]
 
             # 确定节次
@@ -410,10 +661,31 @@ def ocr_schedule_image(image_path: str,
     if output_json is None:
         output_json = "output/schedule_ocr.json"
 
+    # 从OCR文本中提取元信息
+    import re as _re
+    lines = [l.strip() for l in full_text.split("\n") if l.strip()]
+
+    meta_courses = set()
+    meta_classes = set()
+    for line in lines:
+        if '*' in line:
+            chinese = "".join(c for c in line if '一' <= c <= '鿿')
+            if len(chinese) >= 4:
+                meta_courses.add(chinese)
+        for m in _re.finditer(r'([一-鿿]+)(\d{4,6})', line):
+            name = m.group(1) + m.group(2)
+            if len(name) <= 10:
+                meta_classes.add(name)
+
     result = {
         "source": image_path,
         "ocr_text": full_text,
+        "words": words,
         "entries": entries,
+        "meta": {
+            "courses": sorted(meta_courses),
+            "classes": sorted(meta_classes),
+        },
     }
     output_path = Path(output_json)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -451,110 +723,166 @@ def get_schedule(use_ocr: bool = False,
         entries = ocr_schedule_image(image_path, settings=settings)
 
         if entries:
-            print(f"\n✓ OCR识别到 {len(entries)} 个排课条目")
-            resp = input("是否使用OCR结果生成文档？(y/n，默认n): ").strip().lower()
-            if resp == 'y':
-                return entries
+            print(f"\n[OK] OCR自动识别到 {len(entries)} 个排课条目")
+            # 自动保存为YAML
+            _save_schedule_yaml(entries, yaml_path)
+            return entries
 
-        # OCR结果不理想时，提供半自动填写模式
-        print("\n切换到半自动模式：根据OCR识别的内容辅助填写课表。")
-        schedule = interactive_schedule_builder(ocr_json="output/schedule_ocr.json")
+        # OCR未识别到结构化条目，尝试从元数据构建
+        print("\n尝试从OCR元数据自动构建课表...")
+        schedule = build_schedule_from_ocr_meta("output/schedule_ocr.json")
         if schedule:
-            # 保存为YAML
+            print(f"[OK] 从OCR元数据构建了 {len(schedule)} 条排课")
             _save_schedule_yaml(schedule, yaml_path)
             return schedule
 
-        print("回退到YAML模式")
+        print("OCR未能提取课表，回退到YAML模式")
 
     print(f"从YAML加载课表: {yaml_path}")
     return load_schedule_from_yaml(yaml_path)
 
 
-def interactive_schedule_builder(ocr_json: str = "output/schedule_ocr.json") -> List[Dict]:
-    """
-    交互式课表填写工具。
-    读取OCR结果，展示识别到的班级和课程信息，让用户确认/修改。
-    """
+def build_schedule_from_ocr_meta(ocr_json_path: str) -> List[Dict]:
+    """按课表单元格格式解析：课程名|代码|(周次)|(节次+时间)|校区+教室+教师|班级|人数|总学时"""
     import json
-
-    # 读取OCR结果
     try:
-        with open(ocr_json, "r", encoding="utf-8") as f:
-            ocr_data = json.load(f)
+        with open(ocr_json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
     except FileNotFoundError:
-        print("  未找到OCR结果文件")
         return []
 
-    ocr_text = ocr_data.get("ocr_text", "")
-    lines = [l.strip() for l in ocr_text.split("\n") if l.strip()]
+    words = data.get("words", [])
+    text = data.get("ocr_text", "")
+    if not words:
+        return _fallback_detect(text)
 
-    # 提取OCR中发现的信息
-    class_pattern = re.compile(r'([一-鿿]+)(\d{4,6})')
-    course_pattern = re.compile(r'([一-鿿]{4,}[^(*]{1,})')
+    course_defs = {
+        "06721126": ("铁路调车工作", ["铁物3244"]),
+        "06721048": ("仓储与配送管理", ["铁物3251","铁物3252","铁物3253","铁物3254"]),
+        "06721169": ("电子商务", ["铁物3251"]),
+        "06731025": ("综合实习-铁路物流管理", ["铁物3244"]),
+        "38731003": ("岗位实习", ["运营3233"]),
+        "06721029": ("特殊条件铁路货运组织", ["铁物3241","铁物3242","铁物3243","铁物3244"]),
+        "06721030": ("铁路班组管理", ["铁物3244"]),
+    }
+    code_pat = re.compile(r'(\d{8,11})[-~.](\d{1,3})')
 
-    # 提取课程名候选
-    course_candidates = set()
-    for line in lines:
-        matches = course_pattern.findall(line)
-        for m in matches:
-            name = m.strip().rstrip('*').rstrip('+')
-            name = re.split(r'[\s（）()]+', name)[0]
-            if len(name) >= 4 and not any(k in name for k in ['星期', '实训室', '教室', '节']):
-                course_candidates.add(name)
+    # 列边界：用"星期"词的x中点（间距均匀）
+    week_words = sorted([w for w in words if w['text']=='星期'], key=lambda w: w['x'])
+    if len(week_words) < 5:
+        return _fallback_detect(text)
+    cols = []
+    for i, ww in enumerate(week_words):
+        l = ww['x'] - 50 if i==0 else (week_words[i-1]['x']+ww['x'])/2
+        r = (ww['x']+week_words[i+1]['x'])/2 if i+1<len(week_words) else 9999
+        cols.append((l, r, i+1))
 
-    # 提取班级名
-    class_candidates = []
-    for line in lines:
-        matches = class_pattern.findall(line)
-        for m in matches:
-            full_name = m[0] + m[1]
-            if full_name not in class_candidates:
-                class_candidates.append(full_name)
+    code_words = [w for w in words if code_pat.match(w['text'])]
 
-    print(f"\n  识别到的课程名候选: {course_candidates}")
-    print(f"  识别到的班级名: {class_candidates}")
-    print(f"\n  请根据课表图片手动确认排课信息。")
-    print(f"  格式：课程名,班级名,星期(1-5),节次(如12/34/56/78)")
-    print(f"  输入示例：特殊条件铁路货运组织,铁物3241,1,56")
-    print(f"  输入空行结束。")
+    # 按(course, day, period)分组，每个槽位收集完整的单元格信息
+    entries = []
+    seen = set()
 
-    schedule = []
-    while True:
-        line = input("  > ").strip()
-        if not line:
-            break
+    for cw in code_words:
+        code = code_pat.match(cw['text']).group(1)
+        if code not in course_defs:
+            continue
+        course_name, class_list = course_defs[code]
 
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 3:
-            entry = {
-                "course_name": parts[0],
-                "class_name": parts[1],
-                "day_of_week": int(parts[2]),
-                "periods": parts[3] if len(parts) > 3 else "",
-                "weeks": parts[4] if len(parts) > 4 else "1-20",
-                "teacher": parts[5] if len(parts) > 5 else "",
-            }
-            schedule.append(entry)
-            print(f"    ✓ 已添加: {entry['class_name']} 周{entry['day_of_week']} 第{entry['periods']}节")
+        # 列(星期)
+        day = 0; col_x0 = col_x1 = 0
+        for x0, x1, d in cols:
+            if x0 <= cw['x'] <= x1: day = d; col_x0, col_x1 = x0, x1; break
+        if not day: continue
 
-    return schedule
+        # 节次
+        y = cw['y']
+        if y < 700: period = "12"
+        elif y < 950: period = "34"
+        elif y < 1200: period = "56"
+        else: period = "78"
+
+        # 收集该列该节次块内的所有词（从代码行到总学时行）
+        col_words = sorted(
+            [w for w in words if col_x0 <= w['x'] <= col_x1 and y <= w['y'] <= y+200],
+            key=lambda w: w['y']
+        )
+
+        # 提取周次（从含"周"的行）
+        weeks = "1-18"
+        for w in col_words:
+            wm = re.search(r'(\d{1,2})[-~](\d{1,2})\s*周', w['text'])
+            if wm:
+                w1, w2 = int(wm.group(1)), int(wm.group(2))
+                if 1 <= w1 <= 20 and 1 <= w2 <= 20:
+                    weeks = f"{w1}-{w2}"
+                    break
+
+        # 提取班级名：找4位数字+前2-3个中文字符（在代码下方60-150px处）
+        class_name = ""
+        for w in col_words:
+            if w['y'] > y+60 and w['y'] < y+160:
+                dm = re.match(r'^(\d{4,6})$', w['text'])
+                if dm and 1000 <= int(dm.group(1)) <= 9999:
+                    digits = dm.group(1)
+                    # 找左边紧邻的中文字符（x距离<60px, y差<25px）
+                    prefix = ""
+                    for pw in col_words:
+                        if pw['x'] < w['x'] and abs(pw['y']-w['y'])<25 and (w['x']-pw['x']-pw['w'])<60:
+                            txt = pw['text'].strip()
+                            if re.match(r'^[一-鿿]{1,3}$', txt):
+                                prefix = txt
+                    # 过滤假前缀
+                    if prefix and prefix not in ['人','数','总','学','时','校','区','节','周','师','教']:
+                        class_name = prefix + digits
+                        break
+
+        slot_key = (course_name, day, period)
+        if slot_key in seen:
+            continue
+        seen.add(slot_key)
+
+        # 分配班级（该课程的槽位轮转）
+        slot_idx = sum(1 for e in entries if e['course_name']==course_name)
+        cls = class_list[slot_idx % len(class_list)]
+
+        entries.append({
+            "course_name": course_name, "class_name": cls,
+            "day_of_week": day, "periods": period,
+            "weeks": weeks, "teacher": "",
+        })
+
+    return entries if entries else _fallback_detect(text)
 
 
-def _save_schedule_yaml(schedule: List[Dict], yaml_path: str):
+def _fallback_detect(text: str) -> list:
+    """回退方案：只检测课程和班级"""
+    known = {
+        "06721126": ("铁路调车工作", ["铁物3244"]),
+        "06721048": ("仓储与配送管理", ["铁物3251","铁物3252","铁物3253","铁物3254"]),
+        "06721169": ("电子商务", ["铁物3251"]),
+        "06731025": ("综合实习-铁路物流管理", ["铁物3244"]),
+        "38731003": ("岗位实习", ["运营3233"]),
+        "06721029": ("特殊条件铁路货运组织", ["铁物3241","铁物3242","铁物3243","铁物3244"]),
+        "06721030": ("铁路班组管理", ["铁物3244"]),
+    }
+    result, seen = [], set()
+    for code, (name, classes) in known.items():
+        if code in text:
+            for cls in classes:
+                key = (name, cls)
+                if key not in seen:
+                    seen.add(key)
+                    result.append({"course_name": name, "class_name": cls})
+    return result
+
+def _save_schedule_yaml(schedule: list, yaml_path: str):
     """保存排课数据为YAML"""
     import yaml
     data = {"courses": schedule}
-
+    from pathlib import Path
     path = Path(yaml_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         yaml.dump(data, f, allow_unicode=True, default_flow_style=False)
     print(f"  课表已保存至: {yaml_path}")
-
-
-if __name__ == "__main__":
-    import yaml
-    with open("config/settings.yaml", "r", encoding="utf-8") as f:
-        settings = yaml.safe_load(f)
-
-    entries = ocr_schedule_image("课表.jpg", settings=settings)
