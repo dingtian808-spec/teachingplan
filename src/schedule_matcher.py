@@ -16,10 +16,31 @@ def load_schedule(yaml_path: str) -> List[Dict]:
         return yaml.safe_load(f).get("courses", [])
 
 
-def group_by_course(schedule_entries: List[Dict]) -> Dict[str, List[Dict]]:
+def course_key(course_name: str, total_hours: int = 0) -> tuple:
+    """生成课程唯一标识：(课程名, 总学时)，用于区分同名不同学时量的课程"""
+    return (course_name, total_hours)
+
+
+def course_display_name(key: tuple) -> str:
+    """课程标识 → 显示名称"""
+    name, hours = key
+    return f"{name}（{hours}学时）" if hours else name
+
+
+def course_filename_name(key: tuple) -> str:
+    """课程标识 → 文件名安全名称"""
+    name, hours = key
+    if hours:
+        return f"{name}（{hours}学时）"
+    return name
+
+
+def group_by_course(schedule_entries: List[Dict]) -> Dict[tuple, List[Dict]]:
+    """按 (课程名, 总学时) 分组，同名不同学时量视为不同课程"""
     groups = defaultdict(list)
     for entry in schedule_entries:
-        groups[entry["course_name"]].append(entry)
+        key = course_key(entry["course_name"], entry.get("total_hours", 0))
+        groups[key].append(entry)
     return dict(groups)
 
 
@@ -44,80 +65,155 @@ def get_weekday_cn_from_num(day_num: int) -> str:
 
 
 def match_course_to_calendar(
-    course_name: str,
+    course_key: tuple,
     class_entries: List[Dict],
     calendar: CalendarEngine,
 ) -> List[Dict]:
+    course_name = course_display_name(course_key)
     """
     核心逻辑：
-    1. 对每个平行班，列出所有上课日期（按时序排列）
-    2. 第1次课放序号1, 第2次放序号2, ...
-    3. 同一序号内按日期排序
-    4. 周次不同的班级分别标注
+    1. 总学时÷2 = 每个班应上次数（目标值）
+    2. 每班按（星期几, 节次）在所有20周中收集可用日期
+    3. 假日跳过，补课日加入
+    4. 不足目标值时顺延到后续周次，超出时截断
+    5. 同一序号内按班级名称排序
     """
-    # Step 1: 为每个班生成按时序排列的上课记录
-    # {class_name: [(date, week_num, periods), ...]}  按日期排序
+    # 总学时 → 目标次数
+    total_hours = max(e.get("total_hours", 0) for e in class_entries) if class_entries else 0
+    target_sessions = total_hours // 2 if total_hours > 0 else 0
+
+    if target_sessions == 0:
+        return []
+
+    # Step 1: 为每个班按时序收集上课日期
+    # 规则：①原始周次范围内(跳过假日) ②补课日自动加入 ③不够目标时从末尾周次向后顺延
     class_sessions = defaultdict(list)
+    total_weeks = calendar.total_weeks
 
     for entry in class_entries:
         class_name = entry["class_name"]
-        day_of_week = entry.get("day_of_week", 1)  # 默认周一
-        periods = str(entry.get("periods", "12"))   # 默认1-2节
-        week_nums = parse_week_range(entry.get("weeks", "1-20"))
+        day_of_week = entry.get("day_of_week", 1)
+        periods = str(entry.get("periods", "12"))
         weekday_cn = get_weekday_cn_from_num(day_of_week)
 
-        for week_num in week_nums:
+        # 解析原始周次列表（保持课表中设定的中断周次不排课）
+        original_weeks = parse_week_range(entry.get("weeks", "1-20"))
+        max_original_week = max(original_weeks) if original_weeks else 0
+
+        def _add_session(wn, dt):
+            """添加一次课（按日期+节次去重，允许同天不同节次）"""
+            for s in class_sessions[class_name]:
+                if s["date"] == dt and s["periods"] == periods:
+                    return  # 已存在
+            class_sessions[class_name].append({
+                "date": dt, "week": wn,
+                "periods": periods,
+                "text": format_class_time(class_name, dt, periods),
+            })
+
+        # ① 原始周次范围内的课（跳过假日）
+        for week_num in original_weeks:
             date_obj = calendar.get_date(week_num, weekday_cn)
             if date_obj is None:
                 continue
             if calendar.is_holiday(date_obj):
                 continue
+            _add_session(week_num, date_obj)
 
-            class_sessions[class_name].append({
-                "date": date_obj,
-                "week": week_num,
-                "periods": periods,
-                "text": format_class_time(class_name, date_obj, periods),
-            })
+        # ② 补课（调休）：被假期占用的工作日，在补课日补上
+        for actual_date, substitutes_date in calendar.adjustments.items():
+            if calendar.is_holiday(actual_date):
+                continue
+            subs_day_num = substitutes_date.weekday() + 1
+            if subs_day_num != day_of_week:
+                continue
+            # 被替代的周次必须在原始范围内
+            subs_week = (substitutes_date - calendar.start_date).days // 7 + 1
+            if subs_week not in original_weeks:
+                continue
+            _add_session(subs_week, actual_date)
 
-    # 按时序排序每个班的记录
+    # ③ 不够目标时，从每个entry的原始最大周次向后顺延（不填入中间断开的周）
+    for cn in list(class_sessions.keys()):
+        class_sessions[cn].sort(key=lambda s: s["date"])
+        short = target_sessions - len(class_sessions[cn])
+        if short <= 0:
+            continue
+        # 找到该班所有entry的最大原始周次
+        cn_entries = [e for e in class_entries if e["class_name"] == cn]
+        cn_orig_max = 0
+        for e in cn_entries:
+            ow = parse_week_range(e.get("weeks", "1-20"))
+            if ow:
+                cn_orig_max = max(cn_orig_max, max(ow))
+
+        # 从最大周次+1开始往后找可用日期
+        extend_week = cn_orig_max + 1
+        while short > 0 and extend_week <= total_weeks:
+            # 检查该班的各weekday是否有可用日期
+            for e in cn_entries:
+                if short <= 0:
+                    break
+                dow = e.get("day_of_week", 1)
+                wcn = get_weekday_cn_from_num(dow)
+                dt = calendar.get_date(extend_week, wcn)
+                if dt is None or calendar.is_holiday(dt):
+                    continue
+                # 按日期+节次去重（同天不同节次是两门不同的课）
+                periods = str(e.get("periods", "12"))
+                already = any(s["date"] == dt and s["periods"] == periods
+                             for s in class_sessions[cn])
+                if not already:
+                    class_sessions[cn].append({
+                        "date": dt, "week": extend_week,
+                        "periods": periods,
+                        "text": format_class_time(cn, dt, periods),
+                    })
+                    short -= 1
+            extend_week += 1
+
+        if short > 0:
+            print(f"  [{course_name}] {cn}顺延后仍缺{short}次(学期周次不足)")
+
+    # Step 2: 每个班按时序排序，取前 target_sessions 次（顺延或截断）
     for cn in class_sessions:
         class_sessions[cn].sort(key=lambda s: s["date"])
+        if len(class_sessions[cn]) > target_sessions:
+            class_sessions[cn] = class_sessions[cn][:target_sessions]
+        elif len(class_sessions[cn]) < target_sessions:
+            short = target_sessions - len(class_sessions[cn])
+            print(f"  [{course_name}] {cn}仅有{len(class_sessions[cn])}次可用日期,"
+                  f" 距目标{target_sessions}缺{short}次(学期周次不足)")
 
-    # Step 2: 交错合并 —— 序号N = 每个班的第N次课
-    # 找出最大的上课次数
-    max_sessions = max(len(v) for v in class_sessions.values()) if class_sessions else 0
+    # Step 3: 交错合并 —— 序号N = 每个班的第N次课
+    max_sessions = target_sessions
     class_names = sorted(class_sessions.keys())
 
     rows = []
     for seq_idx in range(max_sessions):
         row_sessions = []
-        weeks_set = set()
 
         for cn in class_names:
             sessions = class_sessions[cn]
             if seq_idx < len(sessions):
                 s = sessions[seq_idx]
                 row_sessions.append(s)
-                weeks_set.add(s["week"])
 
         if not row_sessions:
             continue
 
-        # 按日期排序
-        row_sessions.sort(key=lambda s: s["date"])
+        # 按班级名称排序
+        row_sessions.sort(key=lambda s: s["text"])
 
-        # 构建上课时间文本
+        # 构建上课时间文本（按班级顺序）
         date_lines = [s["text"] for s in row_sessions]
 
-        # 周次：同一周显示数字，不同周显示范围 "X-Y"
-        weeks_list = sorted(weeks_set)
-        if len(weeks_list) == 1:
-            week_str = str(weeks_list[0])
-        elif len(weeks_list) == 2 and weeks_list[1] - weeks_list[0] <= 1:
-            week_str = f"{weeks_list[0]}/{weeks_list[1]}"
+        # 周次列：按班级顺序，全相同时合并为一个数字，否则用/隔开
+        week_items = [str(s["week"]) for s in row_sessions]
+        if len(set(week_items)) == 1:
+            week_str = week_items[0]
         else:
-            week_str = f"{weeks_list[0]}-{weeks_list[-1]}"
+            week_str = "/".join(week_items)
 
         rows.append({
             "seq": seq_idx + 1,
@@ -134,14 +230,14 @@ def match_course_to_calendar(
 def generate_all_course_plans(
     schedule_path: str,
     calendar_engine: CalendarEngine,
-) -> Dict[str, List[Dict]]:
+) -> Dict[tuple, List[Dict]]:
     entries = load_schedule(schedule_path)
     course_groups = group_by_course(entries)
 
     plans = {}
-    for course_name, class_entries in course_groups.items():
-        rows = match_course_to_calendar(course_name, class_entries, calendar_engine)
-        plans[course_name] = rows
+    for ck, class_entries in course_groups.items():
+        rows = match_course_to_calendar(ck, class_entries, calendar_engine)
+        plans[ck] = rows
 
     return plans
 

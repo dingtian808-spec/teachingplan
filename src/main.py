@@ -10,34 +10,69 @@ from typing import Dict, List, Optional
 
 import yaml
 
-# 项目根目录 = src/ 的上级
-PROJECT_ROOT = Path(__file__).parent.parent
-os.chdir(str(PROJECT_ROOT))  # 确保工作目录正确
 
-sys.path.insert(0, str(PROJECT_ROOT / "src"))
+def _get_data_dir() -> Path:
+    """获取资源文件目录（config等只读文件）"""
+    if getattr(sys, 'frozen', False):
+        # PyInstaller 打包后，资源在 _MEIPASS 中
+        return Path(sys._MEIPASS)
+    else:
+        return Path(__file__).parent.parent
+
+
+def _get_output_dir() -> Path:
+    """获取输出目录（exe旁边，用户可访问）"""
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).parent
+    else:
+        return Path(__file__).parent.parent
+
+
+# 项目目录
+DATA_DIR = _get_data_dir()
+OUTPUT_DIR = _get_output_dir()
+os.chdir(str(OUTPUT_DIR))  # 确保工作目录正确
+
+# 在开发模式下添加 src 到路径
+if not getattr(sys, 'frozen', False):
+    sys.path.insert(0, str(DATA_DIR / "src"))
 
 from pdf_parser import build_calendar_direct, save_calendar_cache, load_calendar_cache
 from calendar_engine import CalendarEngine
-from ocr_engine import get_schedule, load_schedule_from_yaml, ocr_schedule_image
-from schedule_matcher import generate_all_course_plans, group_by_course
+from ocr_engine import load_schedule_from_yaml
+from docx_parser import get_schedule_from_docx
+from schedule_matcher import generate_all_course_plans, group_by_course, course_display_name, course_key
 from doc_generator import generate_all_documents, generate_progress_table
 
 
+def _read_config(filename: str) -> Dict:
+    """读取配置文件：优先用exe旁边的（用户可自定义），否则用打包内置的"""
+    # 先找 exe/output 旁边的（用户可修改）
+    user_path = OUTPUT_DIR / "config" / filename
+    if user_path.exists():
+        with open(user_path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    # 回退到打包内置的
+    builtin_path = DATA_DIR / "config" / filename
+    if builtin_path.exists():
+        with open(builtin_path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f)
+    return {}
+
+
 def load_settings() -> Dict:
-    with open(PROJECT_ROOT / "config" / "settings.yaml", "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    return _read_config("settings.yaml")
 
 
 def load_holidays() -> Dict:
-    try:
-        with open(PROJECT_ROOT / "config" / "holidays.yaml", "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
-    except FileNotFoundError:
+    cfg = _read_config("holidays.yaml")
+    if not cfg:
         return {"holidays": [], "adjustments": []}
+    return cfg
 
 
 def build_calendar_engine(force_rebuild: bool = False) -> CalendarEngine:
-    cache_file = PROJECT_ROOT / "output" / "calendar.json"
+    cache_file = OUTPUT_DIR / "output" / "calendar.json"
 
     if cache_file.exists() and not force_rebuild:
         print(f"从缓存加载日历: {cache_file}")
@@ -55,15 +90,15 @@ def build_calendar_engine(force_rebuild: bool = False) -> CalendarEngine:
 
 
 def get_course_list(schedule_entries: List[Dict]) -> Dict[str, List[str]]:
+    """返回 {显示名称: [班级列表]}，同名不同学时量显示为不同课程"""
     groups = group_by_course(schedule_entries)
     return {
-        name: sorted(set(e["class_name"] for e in entries))
-        for name, entries in groups.items()
+        course_display_name(key): sorted(set(e["class_name"] for e in entries))
+        for key, entries in groups.items()
     }
 
 
-def run_pipeline(use_ocr: bool = False,
-                 image_path: Optional[str] = None,
+def run_pipeline(docx_path: Optional[str] = None,
                  calendar_pdf: Optional[str] = None,
                  force_rebuild_calendar: bool = False,
                  selected_courses: Optional[List[str]] = None,
@@ -73,8 +108,8 @@ def run_pipeline(use_ocr: bool = False,
     print("  授课计划自动生成工具")
     print("=" * 60)
 
-    output_dir = PROJECT_ROOT / "output"
-    schedule_yaml = str(PROJECT_ROOT / "config" / "schedule.yaml")
+    output_dir = OUTPUT_DIR / "output"
+    schedule_yaml = str(OUTPUT_DIR / "config" / "schedule.yaml")
 
     # Step 1
     print("\n[1/4] 加载校历...")
@@ -87,45 +122,57 @@ def run_pipeline(use_ocr: bool = False,
 
     # Step 2
     print("\n[2/4] 加载课表数据...")
-    schedule_entries = get_schedule(
-        use_ocr=use_ocr,
-        image_path=image_path,
-        yaml_path=schedule_yaml,
-        settings=load_settings(),
-    )
+    if docx_path:
+        print(f"  从Word文档解析课表: {docx_path}")
+        schedule_entries = get_schedule_from_docx(docx_path, schedule_yaml)
+    else:
+        schedule_entries = load_schedule_from_yaml(schedule_yaml)
+
     if not schedule_entries:
         print("  ✗ 未找到课表数据！")
         return
 
     course_groups = group_by_course(schedule_entries)
+    # selected_courses 是显示名称列表（如"铁路行车组织（68学时）"）
     if selected_courses:
-        course_groups = {k: v for k, v in course_groups.items() if k in selected_courses}
-        schedule_entries = [e for e in schedule_entries if e["course_name"] in selected_courses]
+        course_groups = {
+            k: v for k, v in course_groups.items()
+            if course_display_name(k) in selected_courses
+        }
+        schedule_entries = [
+            e for e in schedule_entries
+            if course_display_name(course_key(e["course_name"], e.get("total_hours", 0))) in selected_courses
+        ]
 
     if not course_groups:
         print("  ✗ 没有选中的课程！")
         return
 
     print(f"  课程数: {len(course_groups)}")
-    for name, entries in course_groups.items():
+    for ck, entries in course_groups.items():
         classes = set(e["class_name"] for e in entries)
-        print(f"    - {name}: {len(classes)}个班 ({', '.join(sorted(classes))})")
+        print(f"    - {course_display_name(ck)}: {len(classes)}个班 ({', '.join(sorted(classes))})")
 
     # Step 3
     print("\n[3/4] 匹配课表与校历日期...")
     all_plans = generate_all_course_plans(schedule_yaml, calendar)
     if selected_courses:
-        all_plans = {k: v for k, v in all_plans.items() if k in selected_courses}
+        all_plans = {
+            k: v for k, v in all_plans.items()
+            if course_display_name(k) in selected_courses
+        }
 
+    # course_hours 现在只用于非docx模式（手动YAML），docx模式由总学时自动决定
     if course_hours:
-        for name, rows in all_plans.items():
-            max_seq = course_hours.get(name, 68) // 2
+        for ck, rows in all_plans.items():
+            display = course_display_name(ck)
+            max_seq = course_hours.get(display, 68) // 2
             if len(rows) > max_seq:
-                print(f"  {name}: 截断 {len(rows)} → {max_seq} 次课 (按{course_hours[name]}课时)")
-                all_plans[name] = rows[:max_seq]
+                print(f"  {display}: 截断 {len(rows)} → {max_seq} 次课")
+                all_plans[ck] = rows[:max_seq]
 
-    for name, rows in all_plans.items():
-        print(f"  {name}: {len(rows)}次课")
+    for ck, rows in all_plans.items():
+        print(f"  {course_display_name(ck)}: {len(rows)}次课")
 
     # Step 4
     print("\n[4/4] 生成Word文档...")
@@ -135,18 +182,19 @@ def run_pipeline(use_ocr: bool = False,
     output_path.mkdir(parents=True, exist_ok=True)
     files = []
 
-    for course_name, rows in all_plans.items():
-        if course_name in course_groups:
-            class_names = sorted(set(e["class_name"] for e in course_groups[course_name]))
+    for ck, rows in all_plans.items():
+        display_name = course_display_name(ck)
+        if ck in course_groups:
+            class_names = sorted(set(e["class_name"] for e in course_groups[ck]))
         else:
             class_names = []
 
         from doc_generator import _abbreviate_classes
-        class_list_short = _abbreviate_classes(class_names) if class_names else course_name
-        class_list = "、".join(class_names) if class_names else course_name
+        class_list_short = _abbreviate_classes(class_names) if class_names else display_name
+        class_list = "、".join(class_names) if class_names else display_name
 
         filepath = generate_progress_table(
-            course_name=course_name,
+            course_name=display_name,
             class_list=class_list,
             class_list_short=class_list_short,
             progress_rows=rows,
@@ -167,17 +215,15 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="授课计划自动生成工具")
-    parser.add_argument("--ocr", action="store_true")
-    parser.add_argument("--image", default=None)
-    parser.add_argument("--calendar", default=None)
+    parser.add_argument("--docx", default=None, help="课表Word文档(.docx)路径")
+    parser.add_argument("--calendar", default=None, help="校历PDF路径")
     parser.add_argument("--rebuild-calendar", action="store_true")
     parser.add_argument("--no-gui", action="store_true")
 
     args = parser.parse_args()
 
     calendar_pdf = args.calendar
-    image_path = args.image
-    use_ocr = args.ocr
+    docx_path = args.docx
     selected_courses = None
     course_hours = None
 
@@ -186,46 +232,25 @@ def main():
         try:
             from gui import select_files, select_courses
 
-            cal, img, ocr = select_files(initial_dir=str(PROJECT_ROOT))
-            if cal is None or img is None:
+            cal, docx = select_files(initial_dir=str(OUTPUT_DIR))
+            if cal is None or docx is None:
                 print("用户取消，退出。")
                 input("按回车键关闭...")
                 return
             calendar_pdf = cal
-            image_path = img
-            use_ocr = ocr
+            docx_path = docx
 
-            # 加载课表获取课程列表
-            schedule_yaml = str(PROJECT_ROOT / "config" / "schedule.yaml")
+            # 解析课表文档获取课程列表
+            schedule_yaml = str(OUTPUT_DIR / "config" / "schedule.yaml")
             try:
-                if use_ocr:
-                    # OCR模式：直接识别并生成课表
-                    print("正在OCR识别课表图片...")
-                    from ocr_engine import ocr_schedule_image, build_schedule_from_ocr_meta
-                    ocr_schedule_image(image_path, settings=load_settings())
-                    schedule_entries = build_schedule_from_ocr_meta(
-                        str(PROJECT_ROOT / "output" / "schedule_ocr.json"))
-                    if schedule_entries:
-                        # OCR识别成功，替换YAML（每张课表不同）
-                        from ocr_engine import _save_schedule_yaml
-                        _save_schedule_yaml(schedule_entries, schedule_yaml)
-                        course_info = get_course_list(schedule_entries)
-                        course_names = sorted(course_info.keys())
-                    else:
-                        print("OCR未能识别课表结构，回退到YAML...")
-                        entries = load_schedule_from_yaml(schedule_yaml)
-                        course_info = get_course_list(entries) if entries else {}
-                        course_names = sorted(course_info.keys())
-                    # OCR完成后不再需要再次OCR
-                    use_ocr = False
-                else:
-                    entries = load_schedule_from_yaml(schedule_yaml)
-                    if not entries:
-                        print("未找到课表数据！")
-                        input("按回车键关闭...")
-                        return
-                    course_info = get_course_list(entries)
-                    course_names = sorted(course_info.keys())
+                print("正在解析课表Word文档...")
+                schedule_entries = get_schedule_from_docx(docx_path, schedule_yaml)
+                if not schedule_entries:
+                    print("未从文档中解析到课表数据！")
+                    input("按回车键关闭...")
+                    return
+                course_info = get_course_list(schedule_entries)
+                course_names = sorted(course_info.keys())
             except Exception as e:
                 print(f"加载课表失败: {e}")
                 import traceback; traceback.print_exc()
@@ -237,7 +262,7 @@ def main():
                 input("按回车键关闭...")
                 return
 
-            # 总是弹出课程选择界面（即使只有1门课，也需要输入课时量）
+            # 课程选择界面
             selected = select_courses(course_names, course_info)
             if not selected:
                 print("未选择课程，退出。")
@@ -258,8 +283,7 @@ def main():
 
     # ---- 执行生成 ----
     run_pipeline(
-        use_ocr=use_ocr,
-        image_path=image_path,
+        docx_path=docx_path,
         calendar_pdf=calendar_pdf,
         force_rebuild_calendar=args.rebuild_calendar,
         selected_courses=selected_courses,

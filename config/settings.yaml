@@ -2,11 +2,11 @@
 # 学期基本信息
 
 semester:
-  academic_year: "2025～2026"
-  semester_num: 2          # 第几学期
-  semester_name: "二"       # 中文学期名
-  start_date: "2026-03-02" # 第1周周一日期
-  total_weeks: 20           # 总教学周数
+  academic_year: "2026～2027"
+  semester_num: 1          # 第几学期
+  semester_name: "一"       # 中文学期名
+  start_date: "2026-08-31" # 第1周周一日期
+  total_weeks: 21           # 总教学周数
 
 # 文档生成设置
 output:

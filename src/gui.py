@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 授课计划生成工具 - GUI界面。
-步骤1：选择校历PDF和课表图片
+步骤1：选择校历PDF和课表Word文档
 步骤2：选择要生成的课程
 """
 
@@ -12,7 +12,7 @@ from pathlib import Path
 
 
 def select_files(initial_dir: str = None):
-    """步骤1：弹出文件选择界面"""
+    """步骤1：弹出文件选择界面。返回 (校历PDF路径, 课表docx路径)"""
 
     if initial_dir is None:
         initial_dir = os.getcwd()
@@ -20,12 +20,12 @@ def select_files(initial_dir: str = None):
     root = tk.Tk()
     root.title("授课计划自动生成工具")
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    w, h = 650, 320
+    w, h = 650, 280
     root.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
     root.resizable(True, True)
-    root.minsize(500, 280)
+    root.minsize(500, 250)
 
-    result = {"calendar": "", "image": "", "ocr": False, "confirmed": False}
+    result = {"calendar": "", "docx": "", "confirmed": False}
 
     main = ttk.Frame(root, padding=15)
     main.pack(fill=tk.BOTH, expand=True)
@@ -45,25 +45,23 @@ def select_files(initial_dir: str = None):
         "选择校历PDF", initial_dir, [("PDF文件", "*.pdf")], cal_var, result, "calendar"
     )).pack(side=tk.RIGHT)
 
-    # ---- 课表图片 ----
+    # ---- 课表文档 ----
     row2 = ttk.Frame(main)
     row2.pack(fill=tk.X, pady=3)
-    ttk.Label(row2, text="课表图片：", width=10, font=("微软雅黑", 10)).pack(side=tk.LEFT)
-    img_var = tk.StringVar()
-    ttk.Entry(row2, textvariable=img_var, font=("微软雅黑", 10)).pack(
+    ttk.Label(row2, text="课表文档：", width=10, font=("微软雅黑", 10)).pack(side=tk.LEFT)
+    docx_var = tk.StringVar()
+    ttk.Entry(row2, textvariable=docx_var, font=("微软雅黑", 10)).pack(
         side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
     ttk.Button(row2, text="浏览", width=6, command=lambda: _browse_file(
-        "选择课表图片", initial_dir,
-        [("图片文件", "*.jpg *.jpeg *.png *.bmp")], img_var, result, "image"
+        "选择课表Word文档", initial_dir,
+        [("Word文档", "*.docx *.doc")], docx_var, result, "docx"
     )).pack(side=tk.RIGHT)
 
     # ---- 快速选择 ----
     pdf_files = sorted(Path(initial_dir).glob("*.pdf"))
-    img_files = (sorted(Path(initial_dir).glob("*.jpg")) +
-                 sorted(Path(initial_dir).glob("*.jpeg")) +
-                 sorted(Path(initial_dir).glob("*.png")))
+    docx_files = sorted(Path(initial_dir).glob("*.docx")) + sorted(Path(initial_dir).glob("*.doc"))
 
-    if pdf_files or img_files:
+    if pdf_files or docx_files:
         quick = ttk.Labelframe(main, text="快速选择（当前目录）", padding=8)
         quick.pack(fill=tk.X, pady=8)
         qrow = ttk.Frame(quick)
@@ -71,7 +69,7 @@ def select_files(initial_dir: str = None):
 
         ttk.Label(qrow, text="PDF:", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(0, 3))
         pdf_cb = ttk.Combobox(qrow, values=[str(f) for f in pdf_files],
-                              width=30, state="readonly", font=("微软雅黑", 9))
+                              width=28, state="readonly", font=("微软雅黑", 9))
         pdf_cb.pack(side=tk.LEFT, padx=(0, 20))
         if pdf_files:
             pdf_cb.set(str(pdf_files[0]))
@@ -80,21 +78,16 @@ def select_files(initial_dir: str = None):
         pdf_cb.bind("<<ComboboxSelected>>",
                     lambda e: _on_combo(pdf_cb, cal_var, result, "calendar"))
 
-        ttk.Label(qrow, text="图片:", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(0, 3))
-        img_cb = ttk.Combobox(qrow, values=[str(f) for f in img_files],
-                              width=30, state="readonly", font=("微软雅黑", 9))
-        img_cb.pack(side=tk.LEFT)
-        if img_files:
-            img_cb.set(str(img_files[0]))
-            img_var.set(str(img_files[0]))
-            result["image"] = str(img_files[0])
-        img_cb.bind("<<ComboboxSelected>>",
-                    lambda e: _on_combo(img_cb, img_var, result, "image"))
-
-    # ---- OCR选项 ----
-    ocr_var = tk.BooleanVar(value=False)
-    ttk.Checkbutton(main, text="使用OCR识别课表图片（需安装Tesseract）",
-                    variable=ocr_var).pack(anchor=tk.W, pady=5)
+        ttk.Label(qrow, text="课表:", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(0, 3))
+        docx_cb = ttk.Combobox(qrow, values=[str(f) for f in docx_files],
+                              width=28, state="readonly", font=("微软雅黑", 9))
+        docx_cb.pack(side=tk.LEFT)
+        if docx_files:
+            docx_cb.set(str(docx_files[0]))
+            docx_var.set(str(docx_files[0]))
+            result["docx"] = str(docx_files[0])
+        docx_cb.bind("<<ComboboxSelected>>",
+                    lambda e: _on_combo(docx_cb, docx_var, result, "docx"))
 
     # ---- 按钮 ----
     btn_frame = ttk.Frame(main)
@@ -102,16 +95,15 @@ def select_files(initial_dir: str = None):
 
     def on_next():
         cal = cal_var.get().strip()
-        img = img_var.get().strip()
+        docx = docx_var.get().strip()
         if not cal or not os.path.exists(cal):
             messagebox.showwarning("提示", "请先选择有效的校历PDF文件！")
             return
-        if not img or not os.path.exists(img):
-            messagebox.showwarning("提示", "请先选择有效的课表图片！")
+        if not docx or not os.path.exists(docx):
+            messagebox.showwarning("提示", "请先选择有效的课表Word文档！")
             return
         result["calendar"] = cal
-        result["image"] = img
-        result["ocr"] = ocr_var.get()
+        result["docx"] = docx
         result["confirmed"] = True
         root.destroy()
 
@@ -129,8 +121,8 @@ def select_files(initial_dir: str = None):
     root.mainloop()
 
     if result["confirmed"]:
-        return result["calendar"], result["image"], result["ocr"]
-    return None, None, None
+        return result["calendar"], result["docx"]
+    return None, None
 
 
 def select_courses(course_names, class_info=None):
@@ -147,11 +139,11 @@ def select_courses(course_names, class_info=None):
     root = tk.Tk()
     root.title("选择课程 - 授课计划生成")
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    h = 280 + len(course_names) * 55
-    w = 620
+    h = 320 + len(course_names) * 80
+    w = 860
     root.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
     root.resizable(True, True)
-    root.minsize(550, 300)
+    root.minsize(600, 300)
 
     result = {"selected": [], "confirmed": False}
 
@@ -178,16 +170,22 @@ def select_courses(course_names, class_info=None):
         if name and name not in vars_dict:
             var = tk.BooleanVar(value=True)
             vars_dict[name] = var
-            row = ttk.Frame(list_frame)
-            row.pack(fill=tk.X, pady=2)
-            ttk.Checkbutton(row, variable=var).pack(side=tk.LEFT)
-            ttk.Label(row, text=name, font=("微软雅黑", 10)).pack(side=tk.LEFT, padx=5)
-            # 也添加课时输入
-            ttk.Label(row, text="总课时：", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(20, 2))
+            item_frame = ttk.Frame(list_frame)
+            item_frame.pack(fill=tk.X, pady=4)
+            # 第一行：课程名
+            row1 = ttk.Frame(item_frame)
+            row1.pack(fill=tk.X)
+            ttk.Checkbutton(row1, variable=var).pack(side=tk.LEFT)
+            ttk.Label(row1, text=name, font=("微软雅黑", 10)).pack(side=tk.LEFT, padx=5)
+            # 第二行：课时量
+            row2 = ttk.Frame(item_frame)
+            row2.pack(fill=tk.X)
+            ttk.Label(row2, text="  ").pack(side=tk.LEFT)
+            ttk.Label(row2, text="总课时：", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(0, 2))
             hv = tk.StringVar(value="68")
             hours_vars[name] = hv
-            ttk.Entry(row, textvariable=hv, font=("微软雅黑", 9), width=6).pack(side=tk.LEFT)
-            ttk.Label(row, text="学时 （序号数 = 课时÷2）", font=("微软雅黑", 8)).pack(side=tk.LEFT)
+            ttk.Entry(row2, textvariable=hv, font=("微软雅黑", 9), width=6).pack(side=tk.LEFT)
+            ttk.Label(row2, text="学时 （序号数 = 课时÷2）", font=("微软雅黑", 8)).pack(side=tk.LEFT)
             add_var.set("")
 
     ttk.Button(add_frame, text="添加", command=add_course, width=6).pack(side=tk.LEFT)
@@ -217,31 +215,42 @@ def select_courses(course_names, class_info=None):
     # 课时量输入存储
     hours_vars = {}  # {课程名: StringVar}
 
+    import re
+
     for i, name in enumerate(course_names):
         var = tk.BooleanVar(value=True)  # 默认全选
         vars_dict[name] = var
 
-        row = ttk.Frame(list_frame)
-        row.pack(fill=tk.X, pady=2)
+        # 每门课程用两行：第一行课程名，第二行课时量
+        item_frame = ttk.Frame(list_frame)
+        item_frame.pack(fill=tk.X, pady=4)
 
-        cb = ttk.Checkbutton(row, variable=var)
+        # 第一行：复选框 + 课程名 + 班级
+        row1 = ttk.Frame(item_frame)
+        row1.pack(fill=tk.X)
+        cb = ttk.Checkbutton(row1, variable=var)
         cb.pack(side=tk.LEFT)
 
-        # 课程名 + 班级信息
         label_text = name
         if class_info and name in class_info:
             classes = class_info[name]
             label_text = f"{name}  （{', '.join(classes)}）"
-
-        ttk.Label(row, text=label_text,
+        ttk.Label(row1, text=label_text,
                   font=("微软雅黑", 10)).pack(side=tk.LEFT, padx=5)
 
-        # 课时量输入
-        ttk.Label(row, text="总课时：", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(20, 2))
-        hv = tk.StringVar(value="68")  # 默认68课时
+        # 第二行：课时量输入（从课程名中提取学时量预填）
+        row2 = ttk.Frame(item_frame)
+        row2.pack(fill=tk.X)
+        ttk.Label(row2, text="  ").pack(side=tk.LEFT)  # 缩进对齐复选框
+        default_hours = "68"
+        hm = re.search(r'（(\d+)学时）', name)
+        if hm:
+            default_hours = hm.group(1)
+        ttk.Label(row2, text="总课时：", font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=(0, 2))
+        hv = tk.StringVar(value=default_hours)
         hours_vars[name] = hv
-        ttk.Entry(row, textvariable=hv, font=("微软雅黑", 9), width=6).pack(side=tk.LEFT)
-        ttk.Label(row, text="学时 （序号数 = 课时÷2）", font=("微软雅黑", 8)).pack(side=tk.LEFT)
+        ttk.Entry(row2, textvariable=hv, font=("微软雅黑", 9), width=6).pack(side=tk.LEFT)
+        ttk.Label(row2, text="学时 （序号数 = 课时÷2）", font=("微软雅黑", 8)).pack(side=tk.LEFT)
 
     # 按钮
     btn_frame = ttk.Frame(main)
@@ -301,13 +310,13 @@ def _on_combo(combo, var, result_dict, key):
 
 if __name__ == "__main__":
     # 测试文件选择
-    cal, img, ocr = select_files()
-    if cal and img:
+    cal, docx = select_files()
+    if cal and docx:
         print(f"校历: {cal}")
-        print(f"课表: {img}")
+        print(f"课表: {docx}")
         # 模拟课程选择
         courses = select_courses(
-            ["特殊条件铁路货运组织", "铁路行车组织", "铁路货运组织"],
+            ["特殊条件铁路货运组织", "铁路班组管理"],
             {"特殊条件铁路货运组织": ["铁物3241", "铁物3242", "铁物3243", "铁物3244"]}
         )
         print(f"选中课程: {courses}")

@@ -223,6 +223,16 @@ def generate_progress_table(
                      font_name="宋体", font_size=9,
                      alignment=WD_ALIGN_PARAGRAPH.LEFT)
 
+    # ===== 页脚 =====
+    doc.add_paragraph()
+    footer = doc.add_paragraph()
+    footer.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    run = footer.add_run("丁天出品，欢迎交流")
+    run.font.name = "宋体"
+    run._element.rPr.rFonts.set(qn('w:eastAsia'), '宋体')
+    run.font.size = Pt(9)
+    run.font.color.rgb = RGBColor(128, 128, 128)
+
     # ===== 保存 =====
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
